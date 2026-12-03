@@ -1,14 +1,15 @@
 #include "TApplication.h"
 #include "TButton.h"
 #include "TCanvas.h"
+#include "TCanvasImp.h"
 #include "TColor.h"
 #include "TDirectory.h"
 #include "TFile.h"
+#include "TGFrame.h"
 #include "TH2D.h"
 #include "TInterpreter.h"
 #include "TPad.h"
 
-#include "RQ_OBJECT.h"
 #include "TBananaEditor.hh"
 
 #include <algorithm>
@@ -19,22 +20,6 @@
 std::string INPUT_ROOT_FILENAME{"example_data/kratta_sum.root"};
 std::string MATRIX_NAME_PATTERN{"KRATTA/kratta_pd0pd1_%02i"};
 std::string OUTPUT_PATH{"."};
-
-class ApplicationTerminator
-{
-    RQ_OBJECT("ApplicationTerminator")
-
-  public:
-    void Terminate()
-    {
-        if (gApplication)
-        {
-            gApplication->Terminate(0);
-        }
-    }
-};
-
-ApplicationTerminator gApplicationTerminator;
 
 namespace
 {
@@ -99,13 +84,13 @@ extern "C" void plot_pd0pd1(int det_id, const char *input_root_filename, const c
     file_data.Close();
     // get banana list
 
-    TList *banana_list = new TList();
+    TList banana_list;
 
     TBananaEditor editor(Form("Banana editor KRATTA %i", det_id));
 
     std::string fname = OUTPUT_PATH + "/kratta_pd0pd1_" + std::to_string(det_id) + ".root";
-    editor.SaveToFile(fname.c_str());
-    editor.Init(nullptr, 1600, 800, matrix, banana_list, 0);
+    if (editor.SaveToFile(fname))
+        editor.Init(nullptr, 1600, 800, matrix, &banana_list, 0);
     delete matrix;
 }
 
@@ -113,8 +98,8 @@ void CreateCanvasWithButtons()
 {
     // Create a new canvas
     TCanvas *canvas = new TCanvas("KRATTA", "KRATTA array map", 600, 350);
-    // Closing the selector window should end the ROOT application loop.
-    canvas->Connect("Closed()", "ApplicationTerminator", &gApplicationTerminator, "Terminate()");
+    if (auto *window = dynamic_cast<TGMainFrame *>(canvas->GetCanvasImp()))
+        window->Connect("CloseWindow()", "TApplication", gApplication, "Terminate()");
 
     // Divide the canvas into 64 pads (16x4) + a gap (16x2) + 64 pads (16x4)
     const int ncol = 8;
@@ -179,6 +164,7 @@ int main(int argc, char *argv[])
     }
 
     TApplication app("app", nullptr, nullptr);
+    TBananaEditor::PrintKeyboardShortcuts();
 
     // Declare the compiled function to ROOT's interpreter so TButton can call it
     gInterpreter->Declare(
@@ -190,7 +176,7 @@ int main(int argc, char *argv[])
     // editor.Init(nullptr, 800, 600, h, &banana_list, 0);
 
     CreateCanvasWithButtons();
-    app.Run();
+    app.Run(kTRUE);
 
     return 0;
 }

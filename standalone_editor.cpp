@@ -203,9 +203,11 @@ int main(int argc, char *argv[])
         return 1;
 
     TApplication application("Simple banana editor", nullptr, nullptr);
+    TBananaEditor::PrintKeyboardShortcuts();
     TList         bananaList;
     TBananaEditor editor(("Banana editor: " + options.matrixPath).c_str());
-    editor.SaveToFile(options.outputFile);
+    if (!editor.SaveToFile(options.outputFile))
+        return 1;
     editor.SetDefaultBananaName(options.bananaPrefix);
     editor.Init(nullptr, 1600, 900, matrix.get(), &bananaList, 0);
 

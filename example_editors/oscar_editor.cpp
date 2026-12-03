@@ -1,6 +1,8 @@
 #include "TApplication.h"
 #include "TButton.h"
 #include "TCanvas.h"
+#include "TCanvasImp.h"
+#include "TGFrame.h"
 #include "TColor.h"
 #include "TDirectory.h"
 #include "TFile.h"
@@ -28,12 +30,14 @@ void PrintUsage(const char *program_name)
               << "  -i, --input <file.root>  Input ROOT file with OSCAR histograms\n"
               << "  -o, --output <up-dir> <down-dir>\n"
               << "                            Output directories for OSCARUP and OSCARDOWN\n"
+              << "  -p, --prefix <name>       Prefix before the telescope ID in new cut names\n"
               << "  -h, --help              Show this help message\n"
               << "\n"
-              << "Current/default paths:\n"
+              << "Current/default settings:\n"
               << "  Input:            " << INPUT_ROOT_FILENAME << '\n'
               << "  Output (OSCARUP):  " << BANANA_ROOT_FILEPATH_OSCARUP << '\n'
-              << "  Output (OSCARDOWN): " << BANANA_ROOT_FILEPATH_OSCARDOWN << '\n';
+              << "  Output (OSCARDOWN): " << BANANA_ROOT_FILEPATH_OSCARDOWN << '\n'
+              << "  Banana prefix:      " << BANANA_NAME_PREFIX << '\n';
 }
 
 enum class ParseStatus
@@ -77,6 +81,17 @@ ParseStatus ParseCommandLine(int argc, char *argv[])
             }
             BANANA_ROOT_FILEPATH_OSCARUP   = argv[++i];
             BANANA_ROOT_FILEPATH_OSCARDOWN = argv[++i];
+            continue;
+        }
+
+        if (std::strcmp(arg, "-p") == 0 || std::strcmp(arg, "--prefix") == 0)
+        {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-')
+            {
+                std::cerr << arg << " requires a non-empty banana prefix\n";
+                return ParseStatus::Error;
+            }
+            BANANA_NAME_PREFIX = argv[++i];
             continue;
         }
 
@@ -177,11 +192,15 @@ extern "C" void plot_telescope(int det_id, const char *input_root_filename)
     TList banana_list;
 
     TBananaEditor editor(Form("Banana editor: OSCAR pseudotelescope %i", det_id));
-    editor.SetDefaultBananaName("a14_z6_t" + std::to_string(det_id));
+    editor.SetDefaultBananaName(BANANA_NAME_PREFIX + std::to_string(det_id));
 
     std::string fname = det_id < 64 ? BANANA_ROOT_FILEPATH_OSCARUP : BANANA_ROOT_FILEPATH_OSCARDOWN;
     fname += "/oscar_t_" + std::to_string(det_id) + ".root";
-    editor.SaveToFile(fname.c_str());
+    if (!editor.SaveToFile(fname))
+    {
+        delete matrix;
+        return;
+    }
     editor.Init(nullptr, 1600, 800, matrix, &banana_list, 0);
     delete matrix;
 }
@@ -190,11 +209,9 @@ void CreateCanvasWithButtons()
 {
     // Create a new canvas
     TCanvas *canvas = new TCanvas("Oscar", "OSCAR pseudotelescope map", 800, 450);
-    // Closing the selector window should end the ROOT application loop.
-    if (gApplication)
-    {
-        canvas->Connect("Closed()", "TApplication", gApplication, "Terminate()");
-    }
+    // ROOT's native window close bypasses TCanvas::Closed().
+    if (auto *window = dynamic_cast<TGMainFrame *>(canvas->GetCanvasImp()))
+        window->Connect("CloseWindow()", "TApplication", gApplication, "Terminate()");
 
     // Divide the canvas into 64 pads (16x4) + a gap (16x2) + 64 pads (16x4)
     // blu
@@ -288,6 +305,7 @@ int main(int argc, char *argv[])
     }
 
     TApplication app("Banana App", nullptr, nullptr);
+    TBananaEditor::PrintKeyboardShortcuts();
     // TRint app`("Banana App", nullptr, nullptr);
 
     // Declare the compiled function to ROOT's interpreter so TButton can call it
@@ -300,7 +318,7 @@ int main(int argc, char *argv[])
     // editor.Init(nullptr, 800, 600, h, &banana_list, 0);
 
     CreateCanvasWithButtons();
-    app.Run();
+    app.Run(kTRUE);
 
     return 0;
 }

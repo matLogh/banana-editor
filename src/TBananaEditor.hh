@@ -2,7 +2,10 @@
 #define TBANANA_EDITOR
 
 #include <iostream>
+#include <map>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "RQ_OBJECT.h"
 #include <TApplication.h>
@@ -77,8 +80,11 @@ class TBananaEditor : public TObject
 
     TList *fBananaList;
     TList *fBananaListTemp;
+    std::vector<TObject *> fDiscardedBananas; //!
+    bool                   fOwnsBananaList;   //!
 
     std::string fSaveFileName; // Store filename for saving on exit
+    std::map<std::string, std::vector<std::pair<double, double>>> fSavedBananas; //!
     std::string fDefaultBananaNamePrefix;
 
     int selectedPoint;
@@ -90,9 +96,15 @@ class TBananaEditor : public TObject
     int GetNextFreeBananaNumber();
     std::string GetDefaultBananaNamePrefix() const;
     bool IsEdited();
+    /** Persist additions, edits and deletions relative to the file as last read or saved. */
+    bool SaveBananas(const TList &bananas);
+    /** Delete bananas detached by a context-menu action after that callback has returned. */
+    void DeleteDiscardedBananas();
 
   public:
     TBananaEditor(const char *colName);
+    /** Print the keyboard shortcut summary at application startup. */
+    static void PrintKeyboardShortcuts();
     void Init(const TGWindow *p, UInt_t w, UInt_t h, TH1 *histo, TList *graphBananaList, Int_t id);
     virtual ~TBananaEditor();
     void DrawDefaultCanvas();
@@ -116,7 +128,8 @@ class TBananaEditor : public TObject
     void CloseWindow();
 
     void TryToClose();
-    void SaveToFile(const std::string filename);
+    /** Set the output path and load the existing cuts. Return false on read failure. */
+    bool SaveToFile(const std::string &filename);
     void SetDefaultBananaName(const char *name);
     void SetDefaultBananaName(const std::string &name);
 
@@ -134,7 +147,7 @@ class TBananaEditor : public TObject
 
     static void MoveGraphPoints(TGraph *g, Double_t dx, Double_t dy);
 
-    ClassDef(TBananaEditor, 4)
+    ClassDef(TBananaEditor, 5)
 };
 
 #endif

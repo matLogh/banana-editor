@@ -103,6 +103,8 @@ Main buttons:
 
 - `Add new banana` starts drawing a new cut.
 - `Edit banana` enables editing existing cuts.
+- While editing, right-click a banana and choose `Delete banana`; this works for
+  both newly drawn bananas and `TCutG` objects loaded from the output file.
 - `Done` confirms the active edit.
 - `Cancel` cancels the active edit.
 - `Exit editor` closes the editor and prompts to save unsaved changes.
@@ -208,6 +210,16 @@ Specify where OSCARUP and OSCARDOWN banana ROOT files are saved, respectively:
 ```
 
 The output directories are created automatically if they do not exist.
+
+Set the default name prefix for new cuts with `-p` or `--prefix`:
+
+```bash
+./oscar_editor --prefix a13_z6_t
+```
+
+The editor appends the telescope ID and cut number, giving names such as
+`a13_z6_t3_0`. The default prefix is `a14_z6_t`. Use the `a<A>_z<Z>_t`
+format for cuts that the OSCAR selector will use for particle identification.
 
 Show options:
 
