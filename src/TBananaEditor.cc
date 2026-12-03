@@ -2,6 +2,10 @@
 
 #include <TCutG.h>
 
+#include <cstring>
+#include <filesystem>
+#include <memory>
+
 namespace
 {
 struct HistogramViewRange
@@ -20,9 +24,16 @@ bool AxisContainsRange(const TAxis *axis, double min, double max)
     return axis && min < max && min >= axis->GetXmin() && max <= axis->GetXmax();
 }
 
-void WriteGraphAsCutG(const TGraph *graph)
+int WriteGraphAsCutG(const TGraph *graph)
 {
-    TCutG cut(graph->GetName(), graph->GetN());
+    // The named TCutG constructor registers the new cut in
+    // gROOT->GetListOfSpecials() and deletes an object with the same name. If
+    // graph is an existing cut loaded by SaveToFile(), that would delete the
+    // object we are currently reading. Construct anonymously and assign the
+    // name afterwards to keep this temporary conversion out of that registry.
+    TCutG cut;
+    cut.SetName(graph->GetName());
+    cut.Set(graph->GetN());
     cut.SetTitle(graph->GetTitle());
     cut.SetLineColor(graph->GetLineColor());
     cut.SetLineStyle(graph->GetLineStyle());
@@ -41,19 +52,33 @@ void WriteGraphAsCutG(const TGraph *graph)
         cut.SetPoint(i, x, y);
     }
 
-    cut.Write();
+    return cut.Write(nullptr, TObject::kWriteDelete);
 }
 
-void WriteBananaObject(TObject *obj)
+int WriteBananaObject(const TGraph &graph)
 {
-    TGraph *graph = dynamic_cast<TGraph *>(obj);
-    if (graph)
-    {
-        WriteGraphAsCutG(graph);
-        return;
-    }
+    // A TCutG is already in the on-disk representation we need. In particular,
+    // do not feed a loaded TCutG through WriteGraphAsCutG(): TCutG also derives
+    // from TGraph and creating a second named cut would delete the first one
+    // from ROOT's global cut registry.
+    if (const auto *cut = dynamic_cast<const TCutG *>(&graph))
+        return cut->Write(nullptr, TObject::kWriteDelete);
+    return WriteGraphAsCutG(&graph);
+}
 
-    obj->Write();
+std::vector<std::pair<double, double>> BananaPoints(const TGraph &graph)
+{
+    std::vector<std::pair<double, double>> points;
+    points.reserve(graph.GetN());
+    for (int i = 0; i < graph.GetN(); ++i)
+        points.emplace_back(graph.GetX()[i], graph.GetY()[i]);
+    return points;
+}
+
+bool BananaChanged(const TGraph &graph, const TList &original)
+{
+    const auto *previous = static_cast<const TGraph *>(original.FindObject(graph.GetName()));
+    return !previous || BananaPoints(graph) != BananaPoints(*previous);
 }
 } // namespace
 
@@ -64,7 +89,11 @@ ClassImpQ(TBananaEditor)
       hframe1(nullptr), fBtnNewBanana(nullptr), fBtnEditBanana(nullptr), fBtnDeleteBanana(nullptr),
       fBtnCancel(nullptr), fBtnOK(nullptr), fBtnExit(nullptr), fBtnSave(nullptr), fDefaultBananaNameEntry(nullptr),
       fStatusBar(nullptr), fHist(nullptr), fGraph(nullptr), fBananaList(nullptr), fBananaListTemp(nullptr),
-      selectedPoint(-1), fID(0), fBananaEditStatus(kNothing), fClosing(false)
+      fOwnsBananaList(false), selectedPoint(-1), fID(0), fBananaEditStatus(kNothing), fClosing(false)
+{
+}
+
+void TBananaEditor::PrintKeyboardShortcuts()
 {
     std::cout << "--------------------------\n";
     std::cout << "Keyboard Function Summary:\n"
@@ -80,7 +109,7 @@ ClassImpQ(TBananaEditor)
               << "'m': Modify bananas if no current edit operation is ongoing.\n"
               << "'b': Add new banana if no current edit operation is ongoing.\n"
               << "'l': change log/lin scale for Z axis.\n";
-};
+}
 
 void TBananaEditor::KeyInteract(Int_t event, Int_t px, Int_t /*py*/, TObject * /*selected*/)
 {
@@ -257,33 +286,56 @@ void TBananaEditor::DrawDefaultCanvas()
     DrawAllBananas();
 }
 
-void TBananaEditor::SaveToFile(const std::string savefile)
+bool TBananaEditor::SaveToFile(const std::string &savefile)
 {
-    fSaveFileName = savefile; // Store filename for saving on exit
-    fBananaList = new TList();
+    TDirectory::TContext directoryContext;
+    auto bananas = std::make_unique<TList>();
+    bananas->SetOwner();
+    decltype(fSavedBananas) savedBananas;
 
-    // Load existing bananas if file exists
-    if (!gSystem->AccessPathName(savefile.c_str()))
+    std::error_code error;
+    const bool exists = std::filesystem::exists(savefile, error);
+    if (savefile.empty() || error)
     {
-        TFile *inputFile = TFile::Open(savefile.c_str(), "READ");
-        if (inputFile && inputFile->IsOpen())
+        std::cerr << "Cannot access banana file: " << savefile << '\n';
+        return false;
+    }
+    if (exists)
+    {
+        std::unique_ptr<TFile> inputFile(TFile::Open(savefile.c_str(), "READ"));
+        if (!inputFile || inputFile->IsZombie() || inputFile->TestBit(TFile::kRecovered))
         {
-            fBananaList->SetName("fBananaList");
-            TIter next(inputFile->GetListOfKeys());
-            TKey *key;
-            while ((key = (TKey *)next()))
+            std::cerr << "Cannot safely read banana file: " << savefile << '\n';
+            return false;
+        }
+        TIter next(inputFile->GetListOfKeys());
+        while (auto *key = static_cast<TKey *>(next()))
+        {
+            if (inputFile->GetKey(key->GetName()) != key)
+                continue;
+            auto *type = TClass::GetClass(key->GetClassName());
+            if (!type || !type->InheritsFrom(TGraph::Class()))
+                continue;
+
+            std::unique_ptr<TObject> object(key->ReadObj());
+            auto *graph = dynamic_cast<TGraph *>(object.get());
+            if (!graph)
             {
-                TObject *obj = key->ReadObj();
-                if (obj->InheritsFrom(TGraph::Class()))
-                {
-                    fBananaList->Add(obj);
-                }
+                std::cerr << "Cannot read banana " << key->GetName() << " from " << savefile << '\n';
+                return false;
             }
-            inputFile->Close();
-            delete inputFile;
+            graph->SetName(key->GetName());
+            savedBananas.emplace(key->GetName(), BananaPoints(*graph));
+            bananas->Add(object.release());
         }
     }
+    fSaveFileName = savefile;
+    fSavedBananas = std::move(savedBananas);
+    bananas->SetOwner(false);
+    fBananaList = bananas.release();
+    fOwnsBananaList = true;
     fBananaListTemp = (TList *)fBananaList->Clone("fBananaListTemp");
+    return true;
 }
 
 void TBananaEditor::SetDefaultBananaName(const char *name)
@@ -317,12 +369,36 @@ void TBananaEditor::CancelAction()
                             "EditBanana(Int_t,Int_t,Int_t,TObject*)");
     }
 
-    // fBananaListTemp->Delete(); // delete all list members
+    // fBananaListTemp contains independent clones of the confirmed bananas as
+    // well as a newly-created, unfinished graph. Deleting only the list leaves
+    // those objects in the embedded canvas primitive list, so ROOT can redraw
+    // the cancelled graph later (and may choose a new default canvas if no pad
+    // is current). Detach and destroy every temporary graph before restoring
+    // the confirmed state.
+    fCanvas->cd();
+    TList *primitives = fCanvas->GetListOfPrimitives();
+    fGraph           = nullptr;
+    TIter nextTemporary(fBananaListTemp);
+    while (TObject *object = nextTemporary())
+    {
+        if (primitives)
+        {
+            while (primitives->Remove(object))
+            {
+            }
+        }
+        delete object;
+    }
+    fBananaListTemp->Clear("nodelete");
     delete fBananaListTemp;
+    DeleteDiscardedBananas();
     fBananaListTemp = (TList *)fBananaList->Clone("fBananaListTemp");
 
     fBananaEditStatus = kNothing;
+    fCanvas->SetEditable(true);
     DrawAllBananas(); // refresh all bananas
+    fCanvas->Modified();
+    fCanvas->Update();
     fMain->HideFrame(hframe0);
 
     fBtnNewBanana->SetState(kButtonUp);
@@ -337,12 +413,12 @@ void TBananaEditor::OkAction()
     // disconnect slots, check if >=3 points are present and add point to close the loop if necessary
     if ((fBananaEditStatus == kAddBanana2D) || (fBananaEditStatus == kEditBanana2D))
     {
-        // we need to make sure that all bananas has at least 3 points
+        // Validate the changed polygons. A file can also contain legacy graphs.
         TIter _next(fBananaListTemp);
         while (TObject *obj = _next())
         {
             fGraph = (TGraph *)obj;
-            if (fGraph->GetN() < 3)
+            if (BananaChanged(*fGraph, *fBananaList) && fGraph->GetN() < 3)
             {
                 cout << "***TBananaEditor::OkAction()" << endl << "Not enough points for OK action!" << endl;
                 int retval;
@@ -370,13 +446,15 @@ void TBananaEditor::OkAction()
         while (TObject *obj = next())
         {
             fGraph = (TGraph *)obj;
-            fGraph->GetPoint(0, x_first, y_first);
-            fGraph->GetPoint(fGraph->GetN() - 1, x_last, y_last);
-            if ((x_first != x_last) || (y_first != y_last))
+            if (BananaChanged(*fGraph, *fBananaList))
             {
-                fGraph->SetEditable(true);
-                // fGraph->AddPoint(x_first,y_first); // only for ROOT>6.24
-                fGraph->SetPoint(fGraph->GetN(), x_first, y_first);
+                fGraph->GetPoint(0, x_first, y_first);
+                fGraph->GetPoint(fGraph->GetN() - 1, x_last, y_last);
+                if ((x_first != x_last) || (y_first != y_last))
+                {
+                    fGraph->SetEditable(true);
+                    fGraph->SetPoint(fGraph->GetN(), x_first, y_first);
+                }
             }
             fGraph->SetEditable(false);
         }
@@ -420,12 +498,19 @@ void TBananaEditor::OkAction()
     //     fBtnSave->SetState(kButtonUp);
     fBtnExit->SetState(kButtonUp);
 
-    fBananaList->Clear("nodelete");
+    // Keep confirmed and temporary objects independent. Sharing these pointers
+    // made a later Cancel delete objects still referenced by fBananaList.
+    if (fOwnsBananaList)
+        fBananaList->Delete();
+    else
+        fBananaList->Clear("nodelete");
+
     TIter next_temp(fBananaListTemp);
     while (TObject *obj_temp = next_temp())
     {
-        fBananaList->Add(obj_temp);
+        fBananaList->Add(obj_temp->Clone());
     }
+    DeleteDiscardedBananas();
 
     DrawAllBananas(); // refresh all bananas
 }
@@ -762,77 +847,95 @@ bool TBananaEditor::IsEdited()
 {
     if (fBananaList->GetSize() != fBananaListTemp->GetSize())
         return true;
-    TIter next(fBananaList);
-    while (TObject *obj = next())
+    TIter next(fBananaListTemp);
+    while (auto *graph = static_cast<TGraph *>(next()))
     {
-        TGraph *obj1 = (TGraph *)obj;
-        TGraph *obj2 = (TGraph *)fBananaListTemp->FindObject(obj->GetName());
-        // is same graph in original list?
-        if (!obj2)
+        if (BananaChanged(*graph, *fBananaList))
             return true;
-        int n1 = obj1->GetN();
-        int n2 = obj2->GetN();
-        // are they the same length?
-        if (n1 != n2)
-            return true;
-        double *x1, *x2, *y1, *y2;
-        x1 = obj1->GetX();
-        y1 = obj1->GetY();
-        x2 = obj2->GetX();
-        y2 = obj2->GetY();
-        // are the points identical?
-        for (int i = 0; i < n1; i++)
-        {
-            if ((x1[i] != x2[i]) || (y1[i] != y2[i]))
-                return true;
-        }
     }
     return false;
 }
 
+bool TBananaEditor::SaveBananas(const TList &bananas)
+{
+    if (fSaveFileName.empty())
+        return true;
+
+    decltype(fSavedBananas) currentBananas;
+    std::vector<const TGraph *> changed;
+    TIter next(&bananas);
+    while (auto *graph = static_cast<TGraph *>(next()))
+    {
+        const auto [entry, inserted] =
+            currentBananas.emplace(graph->GetName(), BananaPoints(*graph));
+        if (!inserted)
+        {
+            std::cerr << "Duplicate banana name: " << graph->GetName() << '\n';
+            return false;
+        }
+        const auto saved = fSavedBananas.find(entry->first);
+        if (saved == fSavedBananas.end() || saved->second != entry->second)
+            changed.push_back(graph);
+    }
+
+    std::vector<std::string> removed;
+    for (const auto &saved : fSavedBananas)
+    {
+        if (currentBananas.find(saved.first) == currentBananas.end())
+            removed.push_back(saved.first);
+    }
+    if (changed.empty() && removed.empty())
+        return true;
+
+    TDirectory::TContext directoryContext;
+    std::unique_ptr<TFile> outputFile(TFile::Open(fSaveFileName.c_str(), "UPDATE"));
+    if (!outputFile || outputFile->IsZombie() || !outputFile->IsWritable() ||
+        outputFile->TestBit(TFile::kRecovered))
+    {
+        std::cerr << "Cannot update banana file: " << fSaveFileName << '\n';
+        return false;
+    }
+
+    for (const auto *graph : changed)
+    {
+        const char *name = graph->GetName();
+        if (outputFile->GetKey(name) && fSavedBananas.find(name) == fSavedBananas.end())
+        {
+            std::cerr << "A ROOT object named " << name << " already exists in "
+                      << fSaveFileName << '\n';
+            return false;
+        }
+    }
+
+    outputFile->cd();
+    for (const auto *graph : changed)
+    {
+        if (WriteBananaObject(*graph) <= 0)
+        {
+            std::cerr << "Cannot save banana " << graph->GetName() << " to " << fSaveFileName << '\n';
+            return false;
+        }
+        fSavedBananas[graph->GetName()] = currentBananas.at(graph->GetName());
+    }
+    for (const auto &name : removed)
+    {
+        outputFile->Delete((name + ";*").c_str());
+        fSavedBananas.erase(name);
+    }
+
+    outputFile->Close();
+    if (outputFile->TestBit(TFile::kWriteError))
+    {
+        std::cerr << "Error writing banana file: " << fSaveFileName << '\n';
+        return false;
+    }
+    std::cout << "Bananas saved to: " << fSaveFileName << '\n';
+    return true;
+}
+
 void TBananaEditor::DoSave()
 {
-    fMain->Disconnect("CloseWindow()");
-    // fMain->Connect("CloseWindow()", "TBananaEditor", this, "TryToClose()");
-    // int retval;
-    // new TGMsgBox(
-    //     gClient->GetRoot(), fMain, fMain->GetWindowName(),
-    //     "Saving will send bananas to the server, this action will force-clear histogram set! Do you want to
-    //     proceed?", kMBIconQuestion, kMBYes | kMBNo, &retval);
-    // fMain->Disconnect("CloseWindow()");
-    // fMain->Connect("CloseWindow()", "TBananaEditor", this, "DoExit()");
-    // if (retval == kMBYes)
-    // {
-    // char name[100];
-    // sprintf(name, "%s_banList", fHist->GetName());
-    // TList *returnList = (TList *)fBananaList->Clone(name);
-    // NewBananasFromEditor(returnList);
-    // Emit("NewBananasFromEditor(TList*)", returnList);
-    // fBtnSave->SetState(kButtonDisabled);
-    // }
-
-    TFile *outputFile = TFile::Open(fSaveFileName.c_str(), "RECREATE");
-    if (outputFile && outputFile->IsOpen())
-    {
-        TIter next(fBananaListTemp);
-        TObject *obj;
-        while ((obj = next()))
-        {
-            std::cout << "Saving banana: " << obj->GetName() << std::endl;
-            outputFile->cd();
-            WriteBananaObject(obj);
-        }
-
-        outputFile->Close();
-        delete outputFile;
-        std::cout << "Bananas saved to: " << fSaveFileName << std::endl;
-    }
-    else
-    {
-        std::cerr << "Error: Could not save bananas to " << fSaveFileName << std::endl;
-    }
-
-    fSaveFileName = ""; // Clear the filename to prevent saving on exit
+    SaveBananas(*fBananaList);
 }
 
 // void TBananaEditor::NewBananasFromEditor(TList *bananaList)
@@ -847,36 +950,30 @@ void TBananaEditor::DoExit()
         return;
     }
 
-    int retval;
-    bool isEdited = IsEdited();
+    const TList *bananasToSave = fBananaList;
 
-    if (isEdited)
+    if (IsEdited())
     {
+        int retval = kMBCancel;
         fMain->Disconnect("CloseWindow()");
         fMain->Connect("CloseWindow()", "TBananaEditor", this, "TryToClose()");
-        if (isEdited)
-            new TGMsgBox(gClient->GetRoot(), fMain, fMain->GetWindowName(),
-                         "Some modifications were NOT SAVED. Save before exiting?", kMBIconExclamation,
-                         kMBYes | kMBNo | kMBCancel, &retval);
+        new TGMsgBox(gClient->GetRoot(), fMain, fMain->GetWindowName(),
+                     "Some modifications were NOT SAVED. Save before exiting?", kMBIconExclamation,
+                     kMBYes | kMBNo | kMBCancel, &retval);
         fMain->Disconnect("CloseWindow()");
-        // fMain->Connect("CloseWindow()", "TBananaEditor", this, "DoExit()");
+        fMain->Connect("CloseWindow()", "TBananaEditor", this, "DoExit()");
         if (retval == kMBYes)
-        {
-            DoSave();
-            Emit("ClosingBananaEditor(Int_t)", fID);
-            CloseWindow();
-        }
-        else if (retval == kMBNo)
-        {
-            Emit("ClosingBananaEditor(Int_t)", fID);
-            CloseWindow();
-        }
+            bananasToSave = fBananaListTemp;
+        else if (retval != kMBNo)
+            return;
     }
-    else
+    if (!SaveBananas(*bananasToSave))
     {
-        Emit("ClosingBananaEditor(Int_t)", fID);
-        CloseWindow();
+        SetStatusText("Could not save bananas. See terminal for details.", 0);
+        return;
     }
+    Emit("ClosingBananaEditor(Int_t)", fID);
+    CloseWindow();
 }
 
 void TBananaEditor::TryToClose()
@@ -915,36 +1012,12 @@ void TBananaEditor::CloseWindow()
             gLastHistogramViewRange.ymin < gLastHistogramViewRange.ymax;
     }
 
-    // Save confirmed bananas (fBananaList) to file
-    // Note: fBananaList only contains confirmed changes (updated via OkAction)
-    // Unconfirmed changes in fBananaListTemp are NOT saved
-    if (!fSaveFileName.empty())
-    {
-        TFile *outputFile = TFile::Open(fSaveFileName.c_str(), "RECREATE");
-        if (outputFile && outputFile->IsOpen())
-        {
-            TIter next(fBananaList);
-            TObject *obj;
-            while ((obj = next()))
-            {
-                outputFile->cd();
-                WriteBananaObject(obj);
-            }
-            outputFile->Close();
-            delete outputFile;
-            std::cout << "Bananas saved to: " << fSaveFileName << std::endl;
-        }
-        else
-        {
-            std::cerr << "Error: Could not save bananas to " << fSaveFileName << std::endl;
-        }
-    }
-
     if (fBananaListTemp)
     {
         delete fBananaListTemp;
         fBananaListTemp = nullptr;
     }
+    DeleteDiscardedBananas();
 
     // ROOT deletes a TGMainFrame asynchronously. Disconnect callbacks first so
     // queued GUI events cannot re-enter this stack-allocated editor while the
@@ -1001,9 +1074,6 @@ void TBananaEditor::EventInfo(Int_t event, Int_t px, Int_t py, TObject *selected
 
 void TBananaEditor::AdjustContextMenu()
 {
-    TClass *cl;
-    TList *ml;
-    TClassMenuItem *mi;
     /*
     //TH2F
        cl = gROOT->GetClass("TH2F");
@@ -1065,32 +1135,39 @@ void TBananaEditor::AdjustContextMenu()
        ml = cl->GetMenuList();
        ml->Delete();
        */
-    // TGraph
-    cl = gROOT->GetClass("TGraph");
-    cl->SetContextMenuTitle("Pseudo banana");
-    cl->MakeCustomMenuList();
-    ml = cl->GetMenuList();
-    ml->Delete();
+    const auto configureBananaMenu = [this](const char *className) {
+        TClass *bananaClass = gROOT->GetClass(className);
+        if (!bananaClass)
+            return;
 
-    mi = new TClassMenuItem(TClassMenuItem::kPopupUserFunction, TBananaEditor::Class(), "Insert point",
-                            "ConetextInsertPoint", this, "TObject*", 2);
-    ml->AddLast(mi);
-    mi = new TClassMenuItem(TClassMenuItem::kPopupUserFunction, TBananaEditor::Class(), "Remove point",
-                            "ContextRemovePoint", this, "TObject*", 2);
-    ml->AddLast(mi);
-    mi = new TClassMenuItem(TClassMenuItem::kPopupSeparator, cl);
-    ml->AddLast(mi);
-    mi = new TClassMenuItem(TClassMenuItem::kPopupUserFunction, TBananaEditor::Class(), "Rename banana",
-                            "ContextRenameBanana", this, "TObject*", 2);
-    ml->AddLast(mi);
-    mi = new TClassMenuItem(TClassMenuItem::kPopupUserFunction, TBananaEditor::Class(), "Clone banana",
-                            "ContextCloneBanana", this, "TObject*", 2);
-    ml->AddLast(mi);
-    mi = new TClassMenuItem(TClassMenuItem::kPopupSeparator, cl);
-    ml->AddLast(mi);
-    mi = new TClassMenuItem(TClassMenuItem::kPopupUserFunction, TBananaEditor::Class(), "Delete banana",
-                            "ContextDeleteBanana", this, "TObject*", 2);
-    ml->AddLast(mi);
+        bananaClass->SetContextMenuTitle("Banana");
+        bananaClass->MakeCustomMenuList();
+        TList *menu = bananaClass->GetMenuList();
+        menu->Delete();
+
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupUserFunction,
+                                         TBananaEditor::Class(), "Insert point",
+                                         "ContextInsertPoint", this, "TObject*", 2));
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupUserFunction,
+                                         TBananaEditor::Class(), "Remove point",
+                                         "ContextRemovePoint", this, "TObject*", 2));
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupSeparator, bananaClass));
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupUserFunction,
+                                         TBananaEditor::Class(), "Rename banana",
+                                         "ContextRenameBanana", this, "TObject*", 2));
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupUserFunction,
+                                         TBananaEditor::Class(), "Clone banana",
+                                         "ContextCloneBanana", this, "TObject*", 2));
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupSeparator, bananaClass));
+        menu->AddLast(new TClassMenuItem(TClassMenuItem::kPopupUserFunction,
+                                         TBananaEditor::Class(), "Delete banana",
+                                         "ContextDeleteBanana", this, "TObject*", 2));
+    };
+
+    // Newly drawn bananas are TGraph objects, while bananas loaded from a ROOT
+    // file are TCutG objects. ROOT uses the concrete class for context menus.
+    configureBananaMenu("TGraph");
+    configureBananaMenu("TCutG");
 }
 
 void TBananaEditor::ContextInsertPoint(TObject *obj)
@@ -1127,10 +1204,27 @@ void TBananaEditor::ContextDeleteBanana(TObject *obj)
             // remove from canvas primitives and temporary banana list
             fBananaListTemp->Remove(gr);
             TList *l = fCanvas->GetListOfPrimitives();
-            l->Remove(gr);
-            delete gr;
+            while (l && l->Remove(gr))
+            {
+            }
+            if (fGraph == gr)
+                fGraph = nullptr;
+
+            // ROOT's context-menu dispatcher can still inspect the selected
+            // object after this callback returns. Defer destruction until Done
+            // or Cancel to avoid a use-after-free inside GUI event handling.
+            fDiscardedBananas.emplace_back(gr);
+            fCanvas->Modified();
+            fCanvas->Update();
         }
     }
+}
+
+void TBananaEditor::DeleteDiscardedBananas()
+{
+    for (TObject *object : fDiscardedBananas)
+        delete object;
+    fDiscardedBananas.clear();
 }
 
 void TBananaEditor::ContextUnZoomBoth(TObject *obj)
@@ -1147,40 +1241,39 @@ void TBananaEditor::ContextRenameBanana(TObject *obj)
 {
     if (obj->InheritsFrom(TGraph::Class()))
     {
-        TGraph *gr = (TGraph *)obj;
-        // char    name[100];
+        auto *gr = static_cast<TGraph *>(obj);
 
         fMain->Disconnect("CloseWindow()");
         fMain->Connect("CloseWindow()", "TBananaEditor", this, "TryToClose()");
 
-        int retval;
-        char newName[100];
+        char newName[256]{};
         new TGInputDialog(0, fMain, "Type new name for this banana", gr->GetName(), newName, kVerticalFrame);
-        if (strlen(newName) < 1)
+
+        // ROOT returns two NUL bytes on Cancel and sets the second byte to 1
+        // when the user confirms an empty name.
+        const char *error = nullptr;
+        if (newName[0] == '\0')
         {
-            new TGMsgBox(gClient->GetRoot(), fMain, fMain->GetWindowName(), "Invalid name!", kMBIconStop, kMBClose,
-                         &retval);
-            cout << "***TBananaEditor::ContextRenameBanana()"
-                 << "\tInvalid name!" << endl;
-            fMain->Disconnect("CloseWindow()");
-            fMain->Connect("CloseWindow()", "TBananaEditor", this, "TryToClose()");
-            return;
+            if (newName[1] == 1)
+                error = "Invalid name!";
         }
-        if (fBananaList->FindObject(newName) || fBananaListTemp->FindObject(newName))
+        else if (std::strcmp(newName, gr->GetName()) != 0)
         {
-            new TGMsgBox(gClient->GetRoot(), fMain, fMain->GetWindowName(), "TGraph with this name already exists",
-                         kMBIconStop, kMBClose, &retval);
-            cout << "***TBananaEditor::ContextRenameBanana()"
-                 << "\tInvalid name!" << endl;
-            fMain->Disconnect("CloseWindow()");
-            fMain->Connect("CloseWindow()", "TBananaEditor", this, "TryToClose()");
-            return;
+            if (fBananaList->FindObject(newName) || fBananaListTemp->FindObject(newName))
+                error = "TGraph with this name already exists";
+            else
+                gr->SetName(newName);
         }
 
-        gr->SetName(newName);
+        if (error)
+        {
+            int retval;
+            new TGMsgBox(gClient->GetRoot(), fMain, fMain->GetWindowName(), error, kMBIconStop, kMBClose,
+                         &retval);
+        }
 
         fMain->Disconnect("CloseWindow()");
-        fMain->Connect("CloseWindow()", "TBananaEditor", this, "TryToClose()");
+        fMain->Connect("CloseWindow()", "TBananaEditor", this, "DoExit()");
     }
 }
 
@@ -1302,6 +1395,7 @@ void TBananaEditor::Init(const TGWindow *p, UInt_t w, UInt_t h, TH1 *histo, TLis
     if (fSaveFileName.empty()) // SaveToFile was not called, use passed-in list
     {
         fBananaList = graphBananaList;
+        fOwnsBananaList = false;
         fBananaListTemp = (TList *)graphBananaList->Clone("fBananaListTemp");
     }
 
@@ -1425,4 +1519,9 @@ void TBananaEditor::Init(const TGWindow *p, UInt_t w, UInt_t h, TH1 *histo, TLis
 
 TBananaEditor::~TBananaEditor()
 {
+    if (fOwnsBananaList)
+    {
+        fBananaList->Delete();
+        delete fBananaList;
+    }
 }
